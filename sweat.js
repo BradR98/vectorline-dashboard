@@ -17,6 +17,7 @@ function stripDiacritics(text) {
 
 // packages/edge-core/src/time.ts
 var BC_TIME_ZONE = "Etc/GMT+7";
+var UNPARSEABLE_PT_MINUTES = 9999;
 var SUPPORTED_DISPLAY_TIME_ZONES = Object.freeze([
   { id: "Etc/GMT+7", label: "BC Permanent (GMT-7)", region: "CA", shortLabel: "PT" },
   { id: "America/Vancouver", label: "Pacific (Vancouver / Seattle)", region: "CA", shortLabel: "PT" },
@@ -78,6 +79,15 @@ var formatterCache = /* @__PURE__ */ new Map([
   [`ymd|${BC_TIME_ZONE}`, bcYmdFormatter],
   [`clock|${BC_TIME_ZONE}`, bcClockFormatter]
 ]);
+function parsePtMinutes(ptTime) {
+  const m = String(ptTime || "").trim().match(/(\d{1,2}):(\d{2})\s*(AM|PM)/i);
+  if (!m || m[1] === void 0 || m[2] === void 0 || m[3] === void 0) return UNPARSEABLE_PT_MINUTES;
+  let hr = Number(m[1]);
+  const ampm = m[3].toUpperCase();
+  if (ampm === "PM" && hr !== 12) hr += 12;
+  if (ampm === "AM" && hr === 12) hr = 0;
+  return hr * 60 + Number(m[2]);
+}
 
 // packages/edge-core/src/format.ts
 function formatCanonicalPickToken(rawPick) {
@@ -255,7 +265,8 @@ async function decryptLiveSweatEnvelope(envelope, keyB64Url, subtle = globalThis
 
 // packages/betslip/src/live-sweat/evaluator.ts
 var TEAM_MARKETS = /* @__PURE__ */ new Set(["MONEYLINE", "ML", "SPREAD", "PUCK LINE", "RUN LINE", "POINT SPREAD", "TOTAL", "GAME TOTAL"]);
-var PACE_SAFETY_MARGIN = 0.16;
+var GAME_CLOCK_PACE_SEGMENTS = 6;
+var PACE_SAFETY_MARGIN = 1 / GAME_CLOCK_PACE_SEGMENTS;
 function resolveRemainingFraction(matchup) {
   if (matchup.state === "PRE") return 1;
   if (matchup.state === "FINAL") return 0;
@@ -263,6 +274,13 @@ function resolveRemainingFraction(matchup) {
     return Math.min(1, Math.max(0, matchup.remainingFraction));
   }
   return matchup.isLateGame ? 0.2 : 2 / 3;
+}
+function resolveCompletedPaceBlocks(remainingFraction) {
+  const r = Math.min(1, Math.max(0, remainingFraction));
+  return Math.min(
+    GAME_CLOCK_PACE_SEGMENTS - 1,
+    Math.max(0, Math.floor((1 - r) * GAME_CLOCK_PACE_SEGMENTS + 1e-9))
+  );
 }
 function evaluateLivePaceStatus(current, line, isUnder, state, remainingFraction) {
   if (state === "PRE") return "PRE_GAME";
@@ -272,10 +290,18 @@ function evaluateLivePaceStatus(current, line, isUnder, state, remainingFraction
     if (current === line) return "PUSH_VOID";
     return isUnder ? "CASHED" : "BUSTED";
   }
-  const r = Math.min(1, Math.max(0, remainingFraction));
-  const projected = current + line * r;
-  const cushion = isUnder ? line - projected : projected - line;
-  return cushion >= PACE_SAFETY_MARGIN - 1e-9 ? "ON_PACE" : "SWEAT";
+  const block = resolveCompletedPaceBlocks(remainingFraction);
+  const thresholdCount = Math.max(1, Math.floor(line) + 1);
+  if (!isUnder) {
+    const required = thresholdCount === 1 ? block >= 3 ? 1 : 0 : Math.floor(block * thresholdCount / GAME_CLOCK_PACE_SEGMENTS + 1e-9);
+    return current >= required ? "ON_PACE" : "SWEAT";
+  }
+  if (block === 0) return "SWEAT";
+  if (thresholdCount === 1) {
+    return block >= 3 && current === 0 ? "ON_PACE" : "SWEAT";
+  }
+  const allowance = block * thresholdCount / GAME_CLOCK_PACE_SEGMENTS;
+  return allowance >= 1 - 1e-9 && current < allowance - 1e-9 ? "ON_PACE" : "SWEAT";
 }
 function canonicalSweatMarketKey(rawMarket) {
   const clean = String(rawMarket || "Prop").trim().toUpperCase();
@@ -312,14 +338,65 @@ function findMatchupForGroup(grp, candidates) {
   }
   return null;
 }
+function roundCents(val) {
+  const r = Math.round(val * 100) / 100;
+  return Object.is(r, -0) ? 0 : r;
+}
+function computeToWinAmount(item, hideStakes) {
+  if (hideStakes || item.stake <= 0) return 0;
+  const netDec = item.odds !== 0 ? americanToNetDecimal(item.odds) : 100 / 110;
+  return roundCents(item.stake * netDec);
+}
+function computeDisplayNetAmount(item, status, hideStakes) {
+  if (hideStakes || item.stake <= 0) return 0;
+  const toWin = computeToWinAmount(item, hideStakes);
+  if (status === "CASHED" || status === "ON_PACE" || status === "PRE_GAME" || status === "UNMATCHED") {
+    return toWin;
+  }
+  if (status === "SWEAT" || status === "BUSTED") {
+    return -roundCents(item.stake);
+  }
+  return 0;
+}
 function computeRealizedPnl(item, status, hideStakes) {
   if (hideStakes || item.isPaper || item.stake <= 0) return 0;
-  if (status === "CASHED") {
-    const netDec = item.odds !== 0 ? americanToNetDecimal(item.odds) : 100 / 110;
-    return Math.round(item.stake * netDec * 100) / 100;
-  }
-  if (status === "BUSTED") return -Math.round(item.stake * 100) / 100;
+  if (status === "CASHED") return computeToWinAmount(item, hideStakes);
+  if (status === "BUSTED") return -roundCents(item.stake);
   return 0;
+}
+function badgeForStatus(status) {
+  switch (status) {
+    case "CASHED":
+      return "CASHED";
+    case "BUSTED":
+      return "BUSTED";
+    case "SWEAT":
+      return "SWEAT";
+    case "ON_PACE":
+      return "ON PACE";
+    case "PRE_GAME":
+      return "PRE-GAME";
+    case "PUSH_VOID":
+      return "VOID / PUSH";
+    case "UNMATCHED":
+      return "UNLISTED";
+  }
+}
+function buildEvaluatedWager(params) {
+  const { index, item, status, currentStat, statHeadline, statDetail, hideStakes } = params;
+  return {
+    index,
+    item,
+    status,
+    statusBadge: params.statusBadge ?? badgeForStatus(status),
+    currentStat,
+    statHeadline,
+    statDetail,
+    toWinAmount: computeToWinAmount(item, hideStakes),
+    displayNetAmount: computeDisplayNetAmount(item, status, hideStakes),
+    isVoidNoAction: Boolean(params.isVoidNoAction),
+    realizedCashPnl: computeRealizedPnl(item, status, hideStakes)
+  };
 }
 function evaluateTeamWager(index, item, matchup, mktKey, hideStakes) {
   const away = matchup.awayScore ?? 0;
@@ -328,16 +405,15 @@ function evaluateTeamWager(index, item, matchup, mktKey, hideStakes) {
   const sideUpper = item.pick.toUpperCase();
   const lineNum = Number(item.line);
   if (matchup.state === "PRE") {
-    return {
+    return buildEvaluatedWager({
       index,
       item,
       status: "PRE_GAME",
-      statusBadge: "⏳ PRE-GAME",
       currentStat: null,
-      statHeadline: "0 – 0",
+      statHeadline: "—",
       statDetail: matchup.clockLabel || "Scheduled",
-      realizedCashPnl: 0
-    };
+      hideStakes
+    });
   }
   const teamAbbr = item.team.toUpperCase();
   const isHome = teamAbbr === matchup.homeTeam;
@@ -353,52 +429,35 @@ function evaluateTeamWager(index, item, matchup, mktKey, hideStakes) {
       matchup.state,
       resolveRemainingFraction(matchup)
     );
-    return {
+    return buildEvaluatedWager({
       index,
       item,
       status: status2,
-      statusBadge: badgeForStatus(status2),
       currentStat: totalScore,
       statHeadline: `${totalScore} Total`,
       statDetail: scoreSummary,
-      realizedCashPnl: computeRealizedPnl(item, status2, hideStakes)
-    };
+      hideStakes,
+      isVoidNoAction: false
+    });
   }
   const margin = mktKey === "SPREAD" && Number.isFinite(lineNum) ? teamScore + lineNum - oppScore : teamScore - oppScore;
+  const block = resolveCompletedPaceBlocks(resolveRemainingFraction(matchup));
   let status = "ON_PACE";
   if (matchup.state === "FINAL") {
     status = margin > 0 ? "CASHED" : margin < 0 ? "BUSTED" : "PUSH_VOID";
-  } else if (Math.abs(margin) <= 1 && matchup.isLateGame) {
+  } else if (margin < 0 || margin === 0 && block >= 3) {
     status = "SWEAT";
   }
-  return {
+  return buildEvaluatedWager({
     index,
     item,
     status,
-    statusBadge: badgeForStatus(status),
     currentStat: teamScore,
     statHeadline: scoreSummary,
     statDetail: matchup.clockLabel,
-    realizedCashPnl: computeRealizedPnl(item, status, hideStakes)
-  };
-}
-function badgeForStatus(status) {
-  switch (status) {
-    case "CASHED":
-      return "✅ CASHED";
-    case "BUSTED":
-      return "❌ BUSTED";
-    case "SWEAT":
-      return "🟡 SWEAT";
-    case "ON_PACE":
-      return "🟢 ON PACE";
-    case "PRE_GAME":
-      return "⏳ PRE-GAME";
-    case "PUSH_VOID":
-      return "➖ VOID / PUSH";
-    case "UNMATCHED":
-      return "⚪ UNLISTED";
-  }
+    hideStakes,
+    isVoidNoAction: false
+  });
 }
 var SETTLED_UNIT_EXPAND = {
   AST: "Assists",
@@ -422,20 +481,24 @@ function settledGradeToStatus(grade) {
   if (grade === "PUSH") return "PUSH_VOID";
   return null;
 }
+function isSettledVoidResultText(rawResult) {
+  const clean = String(rawResult || "").trim();
+  if (!clean) return false;
+  return /\b(?:dnp|void|no\s*action|scratch|refund|cancel)/i.test(clean);
+}
 function evaluatePlayerProp(index, item, matchup, allDateMatchups, mktKey, hideStakes) {
   const itemTeam = item.team.trim().toUpperCase();
   const belongsToMatchupTeam = Boolean(matchup && itemTeam) && (itemTeam === matchup.awayTeam.toUpperCase() || itemTeam === matchup.homeTeam.toUpperCase());
   if (matchup?.state === "PRE" && (belongsToMatchupTeam || !itemTeam)) {
-    return {
+    return buildEvaluatedWager({
       index,
       item,
       status: "PRE_GAME",
-      statusBadge: "⏳ PRE-GAME",
-      currentStat: 0,
-      statHeadline: `0 ${item.market}`,
+      currentStat: null,
+      statHeadline: "—",
       statDetail: matchup.clockLabel || "Pre-Game",
-      realizedCashPnl: 0
-    };
+      hideStakes
+    });
   }
   let activeMatchup = matchup;
   let hit = activeMatchup && activeMatchup.state !== "PRE" ? activeMatchup.findPlayer(item.player, item.team) ?? activeMatchup.findPlayer(item.player, "") ?? null : null;
@@ -451,43 +514,44 @@ function evaluatePlayerProp(index, item, matchup, allDateMatchups, mktKey, hideS
     }
   }
   if (!activeMatchup || activeMatchup.state === "PRE") {
-    return {
+    return buildEvaluatedWager({
       index,
       item,
       status: "PRE_GAME",
-      statusBadge: "⏳ PRE-GAME",
-      currentStat: 0,
-      statHeadline: `0 ${item.market}`,
+      currentStat: null,
+      statHeadline: "—",
       statDetail: activeMatchup?.clockLabel || "Pre-Game",
-      realizedCashPnl: 0
-    };
+      hideStakes
+    });
   }
   if (!hit) {
-    const status2 = activeMatchup.state === "FINAL" ? "PUSH_VOID" : "UNMATCHED";
-    return {
+    const isFinalDnp = activeMatchup.state === "FINAL";
+    const status2 = isFinalDnp ? "PUSH_VOID" : "UNMATCHED";
+    return buildEvaluatedWager({
       index,
       item,
       status: status2,
-      statusBadge: status2 === "PUSH_VOID" ? "➖ DNP / VOID" : "⚪ NOT IN LINEUP",
+      statusBadge: isFinalDnp ? "DNP / VOID" : "NOT IN LINEUP",
       currentStat: null,
       statHeadline: "—",
-      statDetail: activeMatchup.state === "FINAL" ? "Did not dress in final boxscore (refund/void)" : "Not yet listed in active game boxscore",
-      realizedCashPnl: 0
-    };
+      statDetail: isFinalDnp ? "Did not dress in final boxscore (refund/void)" : "Not yet listed in active game boxscore",
+      hideStakes,
+      isVoidNoAction: isFinalDnp
+    });
   }
   const statVal = hit.statsByMarket[mktKey];
   const lineNum = item.line !== "" ? Number(item.line) : 0.5;
   if (statVal === void 0 || !Number.isFinite(lineNum)) {
-    return {
+    return buildEvaluatedWager({
       index,
       item,
       status: "ON_PACE",
-      statusBadge: "🟢 LIVE",
+      statusBadge: "LIVE",
       currentStat: null,
       statHeadline: item.market,
       statDetail: hit.summaryText,
-      realizedCashPnl: 0
-    };
+      hideStakes
+    });
   }
   const isUnder = item.pick.toUpperCase() === "UNDER";
   const status = evaluateLivePaceStatus(
@@ -497,16 +561,16 @@ function evaluatePlayerProp(index, item, matchup, allDateMatchups, mktKey, hideS
     activeMatchup.state,
     resolveRemainingFraction(activeMatchup)
   );
-  return {
+  return buildEvaluatedWager({
     index,
     item,
     status,
-    statusBadge: badgeForStatus(status),
     currentStat: statVal,
     statHeadline: `${statVal} ${item.market}`,
     statDetail: hit.summaryText,
-    realizedCashPnl: computeRealizedPnl(item, status, hideStakes)
-  };
+    hideStakes,
+    isVoidNoAction: false
+  });
 }
 function evaluateLiveSweat(payload, matchupsByLeagueDate) {
   let index = 1;
@@ -519,6 +583,12 @@ function evaluateLiveSweat(payload, matchupsByLeagueDate) {
   let totalCashRisk = 0;
   let activeCashRisk = 0;
   let realizedCashPnl = 0;
+  let cashedNetWon = 0;
+  let bustedNetLost = 0;
+  let sweatPotentialLost = 0;
+  let onPacePotentialWon = 0;
+  let preGameStaked = 0;
+  let settledActionStaked = 0;
   const groups = payload.groups.map((grp) => {
     const key = `${grp.league.toUpperCase()}|${grp.gameDate}`;
     const dateMatchups = matchupsByLeagueDate.get(key) ?? [];
@@ -526,6 +596,7 @@ function evaluateLiveSweat(payload, matchupsByLeagueDate) {
     const allItemsSettled = grp.items.length > 0 && grp.items.every((it) => Boolean(it.settledGrade));
     const state = matchup?.state ?? (allItemsSettled ? "FINAL" : "PRE");
     const clockLabel = matchup?.clockLabel || (allItemsSettled ? "Final" : grp.startTime || "Scheduled");
+    const remainingFraction = matchup ? resolveRemainingFraction(matchup) : state === "FINAL" ? 0 : 1;
     const wagers = grp.items.map((item) => {
       const mktKey = canonicalSweatMarketKey(item.market);
       const rawEv = matchup && TEAM_MARKETS.has(mktKey) ? evaluateTeamWager(index++, item, matchup, mktKey, payload.hideStakes) : evaluatePlayerProp(index++, item, matchup, dateMatchups, mktKey, payload.hideStakes);
@@ -535,19 +606,39 @@ function evaluateLiveSweat(payload, matchupsByLeagueDate) {
         const hasLiveBoxscoreStat = rawEv.currentStat !== null && rawEv.status !== "PRE_GAME";
         const normalizedSettled = normalizeSettledStatHeadline(item.settledResult);
         const fallbackHeadline = normalizedSettled || (settledStatus === "CASHED" ? "Settled WIN" : settledStatus === "BUSTED" ? "Settled LOSS" : "Settled PUSH");
-        ev = {
-          ...rawEv,
+        const isHalfLineProp = /\.5$/.test(item.line.trim());
+        const settledVoidNoAction = settledStatus === "PUSH_VOID" && (isSettledVoidResultText(item.settledResult) || rawEv.isVoidNoAction || !normalizedSettled && isHalfLineProp);
+        ev = buildEvaluatedWager({
+          index: rawEv.index,
+          item,
           status: settledStatus,
-          statusBadge: badgeForStatus(settledStatus),
+          currentStat: rawEv.currentStat,
           statHeadline: hasLiveBoxscoreStat ? rawEv.statHeadline : fallbackHeadline,
           statDetail: hasLiveBoxscoreStat ? rawEv.statDetail : "Settled in Wager Tracker",
-          realizedCashPnl: computeRealizedPnl(item, settledStatus, payload.hideStakes)
-        };
+          hideStakes: payload.hideStakes,
+          isVoidNoAction: settledVoidNoAction
+        });
       }
-      if (!item.isPaper && item.stake > 0 && !payload.hideStakes) {
+      const isCashStake = !item.isPaper && item.stake > 0 && !payload.hideStakes;
+      if (isCashStake) {
         totalCashRisk += item.stake;
         if (ev.status !== "CASHED" && ev.status !== "BUSTED" && ev.status !== "PUSH_VOID") {
           activeCashRisk += item.stake;
+        }
+        if (ev.status === "CASHED") {
+          cashedNetWon += ev.toWinAmount;
+          settledActionStaked += item.stake;
+        } else if (ev.status === "BUSTED") {
+          bustedNetLost -= item.stake;
+          settledActionStaked += item.stake;
+        } else if (ev.status === "PUSH_VOID" && !ev.isVoidNoAction) {
+          settledActionStaked += item.stake;
+        } else if (ev.status === "SWEAT") {
+          sweatPotentialLost -= item.stake;
+        } else if (ev.status === "PRE_GAME") {
+          preGameStaked += item.stake;
+        } else if (ev.status === "ON_PACE" || ev.status === "UNMATCHED") {
+          onPacePotentialWon += ev.toWinAmount;
         }
       }
       realizedCashPnl += ev.realizedCashPnl;
@@ -570,9 +661,14 @@ function evaluateLiveSweat(payload, matchupsByLeagueDate) {
       awayScore: matchup?.awayScore ?? null,
       homeScore: matchup?.homeScore ?? null,
       clockLabel,
+      remainingFraction,
       wagers
     };
   });
+  const roundedPnl = roundCents(realizedCashPnl);
+  const roundedSettledAction = roundCents(settledActionStaked);
+  const rawReturnPct = roundedSettledAction > 0 ? Math.round(roundedPnl / roundedSettledAction * 1e3) / 10 : 0;
+  const returnPct = Object.is(rawReturnPct, -0) ? 0 : rawReturnPct;
   return {
     title: payload.title,
     hideStakes: payload.hideStakes,
@@ -585,20 +681,27 @@ function evaluateLiveSweat(payload, matchupsByLeagueDate) {
       liveOnPaceCount,
       preGameCount,
       pushVoidCount,
-      totalCashRisk: Math.round(totalCashRisk * 100) / 100,
-      activeCashRisk: Math.round(activeCashRisk * 100) / 100,
-      realizedCashPnl: Math.round(realizedCashPnl * 100) / 100
+      totalCashRisk: roundCents(totalCashRisk),
+      activeCashRisk: roundCents(activeCashRisk),
+      realizedCashPnl: roundedPnl,
+      cashedNetWon: roundCents(cashedNetWon),
+      bustedNetLost: roundCents(bustedNetLost),
+      sweatPotentialLost: roundCents(sweatPotentialLost),
+      onPacePotentialWon: roundCents(onPacePotentialWon),
+      preGameStaked: roundCents(preGameStaked),
+      settledActionStaked: roundedSettledAction,
+      returnPct
     }
   };
 }
 
 // packages/betslip/src/live-sweat/notifications.ts
 var SETTLED_NOTIFICATION_OPTIONS = [
-  { value: "off", label: "🔕 Alerts: Off" },
-  { value: "all", label: "🔔 Notify: Every Settled" },
-  { value: "win_only", label: "✅ Notify: Wins Only" },
-  { value: "loss_only", label: "❌ Notify: Losses Only" },
-  { value: "other_only", label: "➖ Notify: Push / Void Only" }
+  { value: "off", label: "Alerts: Off" },
+  { value: "all", label: "Notify: Every Settled" },
+  { value: "win_only", label: "Notify: Wins Only" },
+  { value: "loss_only", label: "Notify: Losses Only" },
+  { value: "other_only", label: "Notify: Push / Void Only" }
 ];
 function isSettledNotificationMode(val) {
   return val === "off" || val === "all" || val === "win_only" || val === "loss_only" || val === "other_only";
@@ -616,12 +719,45 @@ function matchesSettledNotificationMode(outcome, mode) {
   if (mode === "loss_only") return outcome === "LOSS";
   return outcome === "OTHER";
 }
+function urlBase64ToUint8Array(base64UrlKey) {
+  const clean = base64UrlKey.trim().replace(/-/g, "+").replace(/_/g, "/");
+  const padLen = (4 - clean.length % 4) % 4;
+  const padded = clean + "=".repeat(padLen);
+  const raw = atob(padded);
+  const buf = new ArrayBuffer(raw.length);
+  const out = new Uint8Array(buf);
+  for (let i = 0; i < raw.length; i++) {
+    out[i] = raw.charCodeAt(i);
+  }
+  return out;
+}
+function normalizePushSubscription(sub) {
+  if (!sub || !sub.endpoint) return null;
+  const json = typeof sub.toJSON === "function" ? sub.toJSON() : void 0;
+  return {
+    endpoint: json?.endpoint ?? sub.endpoint,
+    expirationTime: json?.expirationTime ?? sub.expirationTime ?? null,
+    keys: {
+      p256dh: json?.keys?.p256dh ?? "",
+      auth: json?.keys?.auth ?? ""
+    }
+  };
+}
 var MODE_STORAGE_KEY = "vl_sweat_notify_mode";
 var SEEN_STORAGE_KEY = "vl_sweat_notified_map_v1";
 function createBrowserNotifierHost(win) {
   const getNotifCtor = () => {
     const ctor = win.Notification;
     return typeof ctor === "function" ? ctor : null;
+  };
+  const getPushManager = async () => {
+    if (!("serviceWorker" in win.navigator) || !win.navigator.serviceWorker) return null;
+    try {
+      const reg = await win.navigator.serviceWorker.getRegistration();
+      return reg?.pushManager ?? null;
+    } catch {
+      return null;
+    }
   };
   return {
     getPermission() {
@@ -674,6 +810,36 @@ function createBrowserNotifierHost(win) {
         win.localStorage.setItem(key, value);
       } catch {
       }
+    },
+    supportsWebPush() {
+      return Boolean(
+        getNotifCtor() && "serviceWorker" in win.navigator && win.navigator.serviceWorker && "PushManager" in win
+      );
+    },
+    async getWebPushSubscription() {
+      const pm = await getPushManager();
+      if (!pm) return null;
+      return normalizePushSubscription(await pm.getSubscription());
+    },
+    async subscribeWebPush(vapidPublicKey) {
+      const pm = await getPushManager();
+      if (!pm || !vapidPublicKey.trim()) return null;
+      const existing = await pm.getSubscription();
+      if (existing) return normalizePushSubscription(existing);
+      const created = await pm.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(vapidPublicKey)
+      });
+      return normalizePushSubscription(created);
+    },
+    async unsubscribeWebPush() {
+      const pm = await getPushManager();
+      if (!pm) return null;
+      const existing = await pm.getSubscription();
+      if (!existing) return null;
+      const endpoint = existing.endpoint;
+      await existing.unsubscribe();
+      return endpoint;
     }
   };
 }
@@ -683,7 +849,7 @@ function wagerSignature(gameDate, w) {
 }
 function formatAlertCopy(w, outcome, hideStakes) {
   const it = w.item;
-  const prefix = outcome === "WIN" ? "✅ CASHED" : outcome === "LOSS" ? "❌ BUSTED" : "➖ VOID / PUSH";
+  const prefix = outcome === "WIN" ? "CASHED" : outcome === "LOSS" ? "BUSTED" : "VOID / PUSH";
   const teamTag = it.team ? ` (${it.team})` : "";
   const title = `${prefix} • ${it.player}${teamTag}`;
   const propExpr = formatPropExpression(it.market, it.pick, it.line);
@@ -696,9 +862,10 @@ function formatAlertCopy(w, outcome, hideStakes) {
   return { title, body };
 }
 var SettledBetNotifier = class {
-  constructor(host, onDispatched) {
+  constructor(host, onDispatched, webPushConfig) {
     this.host = host;
     this.onDispatched = onDispatched;
+    this.webPushConfig = webPushConfig ?? null;
     const savedMode = host.readStorage(MODE_STORAGE_KEY);
     this.mode = isSettledNotificationMode(savedMode) ? savedMode : "off";
     const rawSeen = host.readStorage(SEEN_STORAGE_KEY);
@@ -718,22 +885,49 @@ var SettledBetNotifier = class {
   host;
   onDispatched;
   mode;
+  webPushConfig = null;
   observedSignatures = /* @__PURE__ */ new Set();
   notifiedOutcomes = /* @__PURE__ */ new Map();
   getMode() {
     return this.mode;
   }
+  /** Attaches or updates the optional VAPID Web Push transport for closed-app PWA background push delivery. */
+  configureWebPush(config) {
+    this.webPushConfig = config;
+  }
+  supportsWebPush() {
+    return Boolean(this.host.supportsWebPush?.());
+  }
+  /** Synchronizes the browser's W3C `PushManager` subscription with the active notification mode. */
+  async syncWebPushSubscription() {
+    if (!this.webPushConfig) return null;
+    if (this.mode === "off") {
+      const endpoint = await this.host.unsubscribeWebPush?.();
+      if (endpoint && this.webPushConfig.unregisterSubscription) {
+        await this.webPushConfig.unregisterSubscription(endpoint);
+      }
+      return null;
+    }
+    if (this.host.getPermission() !== "granted") return null;
+    const sub = await this.host.subscribeWebPush?.(this.webPushConfig.vapidPublicKey) ?? null;
+    if (sub && this.webPushConfig.registerSubscription) {
+      await this.webPushConfig.registerSubscription(sub, this.mode);
+    }
+    return sub;
+  }
   async setMode(next) {
     this.mode = next;
     this.host.writeStorage(MODE_STORAGE_KEY, next);
     if (next === "off") {
-      return { mode: next, permission: this.host.getPermission() };
+      const pushSubscription2 = await this.syncWebPushSubscription();
+      return { mode: next, permission: this.host.getPermission(), pushSubscription: pushSubscription2 };
     }
     let perm = this.host.getPermission();
     if (perm === "default") {
       perm = await this.host.requestPermission();
     }
-    return { mode: next, permission: perm };
+    const pushSubscription = perm === "granted" ? await this.syncWebPushSubscription() : null;
+    return { mode: next, permission: perm, pushSubscription };
   }
   /**
    * Processes a freshly evaluated card:
@@ -785,7 +979,7 @@ var SettledBetNotifier = class {
       if (!w.grade || w.grade === "OPEN") continue;
       const outcome = w.grade === "WIN" ? "WIN" : w.grade === "LOSS" ? "LOSS" : "OTHER";
       if (!matchesSettledNotificationMode(outcome, this.mode)) continue;
-      const prefix = outcome === "WIN" ? "✅ CASHED" : outcome === "LOSS" ? "❌ BUSTED" : "➖ VOID / PUSH";
+      const prefix = outcome === "WIN" ? "CASHED" : outcome === "LOSS" ? "BUSTED" : "VOID / PUSH";
       const teamTag = w.team ? ` (${w.team})` : "";
       const title = `${prefix} • ${w.player}${teamTag}`;
       const propExpr = formatPropExpression(w.market, w.pick, w.line);
@@ -806,25 +1000,98 @@ var SettledBetNotifier = class {
   }
 };
 
-// packages/betslip/src/live-sweat/view.ts
-var SAVED_SYNC_KEY_STORAGE = "vl_live_sweat_sync_key";
-var DEFAULT_LIVE_SWEAT_LOGO_URL = "./icons/icon-48.png";
-function formatClockStamp(at) {
-  return at.toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" });
-}
+// packages/betslip/src/live-sweat/view-render.ts
 function formatSignedCurrency(val) {
   const abs = Math.abs(val).toFixed(2);
   if (val > 0) return `+$${abs}`;
   if (val < 0) return `-$${abs}`;
   return "$0.00";
 }
-var LIVE_STATUS_TOOLTIPS = {
-  CASHED: "Line clinched (or settled Win).",
-  BUSTED: "Cannot win from current/final score.",
-  ON_PACE: "Ahead of required game pace.",
-  SWEAT: "Behind pace or near Under bust limit.",
-  PRE_GAME: "Awaiting puck drop."
-};
+function formatPlainCurrency(val) {
+  return `$${Math.abs(val).toFixed(2)}`;
+}
+function formatSignedPercent(val) {
+  const abs = Math.abs(val).toFixed(1);
+  if (val > 0) return `+${abs}%`;
+  if (val < 0) return `-${abs}%`;
+  return "0.0%";
+}
+function formatSweatDateHeading(rawTitle) {
+  const clean = String(rawTitle || "").trim();
+  if (!clean || /^VectorLine\s+Live\s+Sweat$/i.test(clean)) return "Today";
+  return clean.replace(/\s+—\s+.*?\bSweat\b.*$/i, "").trim() || clean;
+}
+function groupOrderKey(grp) {
+  const g = grp.group;
+  if (g.awayTeam && g.homeTeam) return `${g.league}|${g.gameDate}|${g.awayTeam}@${g.homeTeam}`;
+  if (g.gameId) return `${g.league}|${g.gameId}`;
+  return `${g.league}|${g.gameDate}|${g.items[0]?.team ?? ""}|${g.items[0]?.player ?? ""}`;
+}
+function stateSortTier(state) {
+  if (state === "LIVE") return 0;
+  if (state === "PRE") return 1;
+  return 2;
+}
+function sortLiveSweatGroups(groups) {
+  return [...groups].map((grp, idx) => ({ grp, idx })).sort((a, b) => {
+    const tierDiff = stateSortTier(a.grp.state) - stateSortTier(b.grp.state);
+    if (tierDiff !== 0) return tierDiff;
+    if (a.grp.state === "LIVE") {
+      const remDiff = a.grp.remainingFraction - b.grp.remainingFraction;
+      if (Math.abs(remDiff) > 1e-6) return remDiff;
+    }
+    if (a.grp.state === "PRE") {
+      const startDiff = parsePtMinutes(a.grp.group.startTime) - parsePtMinutes(b.grp.group.startTime);
+      if (startDiff !== 0) return startDiff;
+    }
+    return a.idx - b.idx;
+  }).map((entry) => entry.grp);
+}
+function matchesDashboardFilter(wager, filter) {
+  if (filter === null) return true;
+  if (filter === "CASHED") return wager.status === "CASHED";
+  if (filter === "BUSTED") return wager.status === "BUSTED";
+  if (filter === "SWEAT") return wager.status === "SWEAT";
+  if (filter === "ON_PACE") return wager.status === "ON_PACE" || wager.status === "UNMATCHED";
+  if (filter === "PRE_GAME") return wager.status === "PRE_GAME";
+  return wager.status === "CASHED" || wager.status === "BUSTED" || wager.status === "PUSH_VOID";
+}
+function dashboardFilterLabel(filter) {
+  switch (filter) {
+    case "CASHED":
+      return "Cashed";
+    case "BUSTED":
+      return "Busted";
+    case "SWEAT":
+      return "Sweat";
+    case "ON_PACE":
+      return "On Pace";
+    case "PRE_GAME":
+      return "Pre-Game";
+    case "NET_WIN":
+      return "Net Win";
+  }
+}
+function renderHeaderBrandLogo(doc, brandLogoUrl, brandMonogram) {
+  const wrap = h(doc, "span", { class: "vls-header-logo", "aria-hidden": "true" }, []);
+  if (brandLogoUrl) {
+    const img = h(doc, "img", {
+      class: "vls-header-logo-img",
+      src: brandLogoUrl,
+      alt: "",
+      width: 24,
+      height: 24,
+      decoding: "async"
+    });
+    img.addEventListener("error", () => {
+      wrap.replaceChildren(h(doc, "span", { class: "vls-header-monogram" }, [brandMonogram || "VL"]));
+    });
+    wrap.appendChild(img);
+  } else {
+    wrap.appendChild(h(doc, "span", { class: "vls-header-monogram" }, [brandMonogram || "VL"]));
+  }
+  return wrap;
+}
 function renderLiveSweatMaxEdgeBadge(doc, it, brandLogoUrl, brandMonogram) {
   if (typeof it.maxEdgeRank !== "number" || !Number.isFinite(it.maxEdgeRank) || it.maxEdgeRank < 1) {
     return null;
@@ -851,8 +1118,8 @@ function renderLiveSweatMaxEdgeBadge(doc, it, brandLogoUrl, brandMonogram) {
       class: "vls-max-edge-img",
       src: brandLogoUrl,
       alt: "",
-      width: 18,
-      height: 18,
+      width: 16,
+      height: 16,
       decoding: "async"
     });
     img.addEventListener("error", () => {
@@ -864,62 +1131,71 @@ function renderLiveSweatMaxEdgeBadge(doc, it, brandLogoUrl, brandMonogram) {
   }
   return badgeEl;
 }
+function formatRightColumnNet(w, hideStakes) {
+  if (hideStakes || w.item.stake <= 0) return "—";
+  if (w.status === "PUSH_VOID") return "$0.00";
+  return formatSignedCurrency(w.displayNetAmount);
+}
+function accessibleStatusName(status) {
+  switch (status) {
+    case "CASHED":
+      return "Cashed";
+    case "BUSTED":
+      return "Busted";
+    case "SWEAT":
+      return "Sweat";
+    case "ON_PACE":
+      return "On Pace";
+    case "PRE_GAME":
+      return "Pre-Game";
+    case "PUSH_VOID":
+      return "Push / Void";
+    case "UNMATCHED":
+      return "Unlisted";
+  }
+}
 function renderWagerRow(doc, w, hideStakes, brandLogoUrl, brandMonogram) {
   const it = w.item;
   const oddsStr = it.odds !== 0 ? ` (${formatSignedOdds(it.odds, { zeroAsBlank: true })})` : "";
   const propExpr = formatPropExpression(it.market, it.pick, it.line);
   const teamPart = it.team ? ` (${it.team})` : "";
-  const paperPart = it.isPaper ? " [PAPER]" : "";
   const maxEdgeBadge = renderLiveSweatMaxEdgeBadge(doc, it, brandLogoUrl, brandMonogram);
-  let stakePart = "";
-  if (!hideStakes && it.stake > 0 && it.odds !== 0) {
-    const toWin = it.stake * americanToNetDecimal(it.odds);
-    stakePart = `${it.isPaper ? "Paper $" : "$"}${it.stake.toFixed(2)} → $${toWin.toFixed(2)}`;
-  }
+  const statusSlug = w.status.toLowerCase();
+  const stakeText = !hideStakes && it.stake > 0 ? formatPlainCurrency(it.stake) : "—";
+  const rightNetText = formatRightColumnNet(w, hideStakes);
+  const rowAria = `${it.player}${teamPart}, ${propExpr}${oddsStr}, ${accessibleStatusName(w.status)}`;
   return h(
     doc,
     "li",
-    { class: `vls-wager vls-status-${w.status.toLowerCase()}` },
+    {
+      class: `vls-wager vls-status-${statusSlug}`,
+      "data-vls-status": w.status,
+      "aria-label": rowAria
+    },
     [
-      h(doc, "div", { class: "vls-wager-top" }, [
-        h(
-          doc,
-          "span",
-          {
-            class: `vls-badge vls-badge-${w.status.toLowerCase()}`,
-            "data-vls-tip": LIVE_STATUS_TOOLTIPS[w.status] ?? "Live wager status."
-          },
-          [w.statusBadge]
-        ),
-        h(
-          doc,
-          "span",
-          {
-            class: "vls-stat-pill",
-            "data-vls-tip": "Current live stat vs. line.",
-            "data-vls-tip-align": "end"
-          },
-          [w.statHeadline]
-        )
+      h(doc, "div", { class: "vls-wager-stake-col" }, [
+        stakeText,
+        it.isPaper ? h(doc, "span", { class: "vls-paper-tag" }, ["PAPER"]) : null
       ]),
-      h(doc, "div", { class: "vls-wager-title" }, [
-        `${w.index}. `,
-        maxEdgeBadge,
-        `${it.player}${teamPart} — ${propExpr}${oddsStr}${paperPart}`
+      h(doc, "div", { class: "vls-wager-info-col" }, [
+        h(doc, "div", { class: "vls-wager-player" }, [
+          maxEdgeBadge,
+          h(doc, "span", { class: "vls-wager-player-name" }, [`${it.player}${teamPart}`])
+        ]),
+        h(doc, "div", { class: "vls-wager-market" }, [`${propExpr}${oddsStr}`]),
+        h(doc, "div", { class: "vls-wager-detail" }, [w.statDetail])
       ]),
-      h(doc, "div", { class: "vls-wager-meta" }, [
-        h(doc, "span", { class: "vls-stat-detail" }, [w.statDetail]),
-        stakePart ? h(doc, "span", { class: "vls-stake" }, [stakePart]) : null
-      ])
+      h(doc, "div", { class: "vls-wager-stat-col" }, [w.statHeadline]),
+      h(doc, "div", { class: `vls-wager-net-col vls-net-${statusSlug}` }, [rightNetText])
     ]
   );
 }
-function renderGroupCard(doc, grp, hideStakes, brandLogoUrl, brandMonogram) {
+function renderGroupCard(doc, grp, wagersToRender, hideStakes, brandLogoUrl, brandMonogram) {
   const g = grp.group;
   const matchupTitle = g.awayTeam && g.homeTeam ? `${g.awayTeam} @ ${g.homeTeam}` : g.awayTeam || g.homeTeam || `${g.league} Matchup`;
   const scoreText = grp.state === "PRE" || grp.awayScore === null || grp.homeScore === null ? g.startTime || "Pre-Game" : `${g.awayTeam} ${grp.awayScore} – ${g.homeTeam} ${grp.homeScore}`;
   const stateClass = grp.state.toLowerCase();
-  return h(doc, "section", { class: `vls-card vls-game-${stateClass}` }, [
+  return h(doc, "section", { class: `vls-card vls-game-${stateClass}`, "data-vls-matchup": matchupTitle }, [
     h(doc, "header", { class: "vls-card-head" }, [
       h(doc, "div", {}, [
         h(doc, "span", { class: "vls-league-tag" }, [g.league]),
@@ -934,49 +1210,77 @@ function renderGroupCard(doc, grp, hideStakes, brandLogoUrl, brandMonogram) {
       doc,
       "ul",
       { class: "vls-list", "aria-label": `${matchupTitle} wagers` },
-      grp.wagers.map((w) => renderWagerRow(doc, w, hideStakes, brandLogoUrl, brandMonogram))
+      wagersToRender.map((w) => renderWagerRow(doc, w, hideStakes, brandLogoUrl, brandMonogram))
     )
   ]);
 }
-function renderSummaryBar(doc, card) {
+function renderSummaryBar(doc, card, activeFilter, onToggleFilter) {
   const s = card.summary;
-  const chips = [
-    h(doc, "div", { class: "vls-kpi vls-kpi-cashed" }, [
-      h(doc, "span", { class: "vls-kpi-val" }, [String(s.cashedCount)]),
-      h(doc, "span", { class: "vls-kpi-lbl" }, ["✅ Cashed"])
-    ]),
-    h(doc, "div", { class: "vls-kpi vls-kpi-busted" }, [
-      h(doc, "span", { class: "vls-kpi-val" }, [String(s.bustedCount)]),
-      h(doc, "span", { class: "vls-kpi-lbl" }, ["❌ Busted"])
-    ]),
-    h(doc, "div", { class: "vls-kpi vls-kpi-sweat" }, [
-      h(doc, "span", { class: "vls-kpi-val" }, [String(s.sweatCount)]),
-      h(doc, "span", { class: "vls-kpi-lbl" }, ["🟡 Sweat"])
-    ]),
-    h(doc, "div", { class: "vls-kpi vls-kpi-live" }, [
-      h(doc, "span", { class: "vls-kpi-val" }, [String(s.liveOnPaceCount)]),
-      h(doc, "span", { class: "vls-kpi-lbl" }, ["🟢 On Pace"])
-    ]),
-    h(doc, "div", { class: "vls-kpi vls-kpi-pre" }, [
-      h(doc, "span", { class: "vls-kpi-val" }, [String(s.preGameCount)]),
-      h(doc, "span", { class: "vls-kpi-lbl" }, ["⏳ Pre"])
-    ])
+  const showMoney = !card.hideStakes;
+  const buildPill = (key, toneClass, title, mainValue, bottomValue) => {
+    const isActive = activeFilter === key;
+    const btn = h(
+      doc,
+      "button",
+      {
+        type: "button",
+        class: `vls-kpi ${toneClass}${isActive ? " vls-kpi-active" : ""}`,
+        "data-vls-filter": key,
+        "aria-pressed": isActive ? "true" : "false",
+        "aria-label": `Filter by ${title}`
+      },
+      [
+        h(doc, "span", { class: "vls-kpi-lbl" }, [title]),
+        h(doc, "span", { class: "vls-kpi-val" }, [mainValue]),
+        bottomValue !== null ? h(doc, "span", { class: "vls-kpi-amt" }, [bottomValue]) : null
+      ]
+    );
+    btn.addEventListener("click", () => onToggleFilter(key));
+    return btn;
+  };
+  const netWinTone = s.realizedCashPnl > 0 ? "vls-kpi-cashed" : s.realizedCashPnl < 0 ? "vls-kpi-busted" : "vls-kpi-pre";
+  const pills = [
+    buildPill("CASHED", "vls-kpi-cashed", "Cashed", String(s.cashedCount), showMoney ? formatSignedCurrency(s.cashedNetWon) : null),
+    buildPill("BUSTED", "vls-kpi-busted", "Busted", String(s.bustedCount), showMoney ? formatSignedCurrency(s.bustedNetLost) : null),
+    buildPill("SWEAT", "vls-kpi-sweat", "Sweat", String(s.sweatCount), showMoney ? formatSignedCurrency(s.sweatPotentialLost) : null),
+    buildPill("ON_PACE", "vls-kpi-pace", "On Pace", String(s.liveOnPaceCount), showMoney ? formatSignedCurrency(s.onPacePotentialWon) : null),
+    buildPill("PRE_GAME", "vls-kpi-pre", "Pre-Game", String(s.preGameCount), showMoney ? formatPlainCurrency(s.preGameStaked) : null)
   ];
-  if (!card.hideStakes && s.totalCashRisk > 0) {
-    chips.push(
-      h(doc, "div", { class: "vls-kpi vls-kpi-pnl" }, [
-        h(doc, "span", { class: "vls-kpi-val" }, [formatSignedCurrency(s.realizedCashPnl)]),
-        h(doc, "span", { class: "vls-kpi-lbl" }, [`Realized ($${s.activeCashRisk.toFixed(0)} live)`])
-      ])
+  if (showMoney) {
+    pills.push(
+      buildPill(
+        "NET_WIN",
+        netWinTone,
+        "Net Win",
+        formatSignedCurrency(s.realizedCashPnl),
+        formatSignedPercent(s.returnPct)
+      )
     );
   }
-  return h(doc, "section", { class: "vls-kpis", "aria-label": "Live sweat summary" }, chips);
+  return h(
+    doc,
+    "section",
+    {
+      class: `vls-kpis${activeFilter !== null ? " vls-kpis-filtered" : ""}`,
+      "aria-label": "Wager tracker summary"
+    },
+    pills
+  );
+}
+
+// packages/betslip/src/live-sweat/view.ts
+var SAVED_SYNC_KEY_STORAGE = "vl_live_sweat_sync_key";
+var DEFAULT_LIVE_SWEAT_LOGO_URL = "./icons/icon-48.png";
+var DEFAULT_SMART_SORT_INTERVAL_MS = 10 * 6e4;
+function formatClockStamp(at) {
+  return at.toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" });
 }
 function mountLiveSweatPage(win, container, options) {
   const doc = win.document;
   const now = options.now ?? (() => /* @__PURE__ */ new Date());
   const fetchImpl = options.fetch ?? (win.fetch ? win.fetch.bind(win) : globalThis.fetch.bind(globalThis));
   const pollIntervalMs = options.pollIntervalMs ?? 3e4;
+  const sortIntervalMs = options.sortIntervalMs ?? DEFAULT_SMART_SORT_INTERVAL_MS;
   const liveFeedUrl = options.liveFeedUrl ?? "./live_sweat.json";
   const brandLogoUrl = options.brandLogoUrl !== void 0 ? options.brandLogoUrl : DEFAULT_LIVE_SWEAT_LOGO_URL;
   const brandMonogram = options.brandMonogram ?? "VL";
@@ -989,10 +1293,14 @@ function mountLiveSweatPage(win, container, options) {
   const notifHost = options.notifierHost ?? createBrowserNotifierHost(win);
   const alertToastBanner = h(doc, "div", { class: "vls-alert-banner", role: "alert" });
   alertToastBanner.hidden = true;
-  const notifier = new SettledBetNotifier(notifHost, (alert) => {
-    alertToastBanner.hidden = false;
-    alertToastBanner.textContent = `${alert.title} — ${alert.body}`;
-  });
+  const notifier = new SettledBetNotifier(
+    notifHost,
+    (alert) => {
+      alertToastBanner.hidden = false;
+      alertToastBanner.textContent = `${alert.title} — ${alert.body}`;
+    },
+    options.webPush ?? null
+  );
   const readSavedKey = () => {
     const fromHash = extractLiveSweatSyncKey(win.location.hash);
     if (fromHash) {
@@ -1007,9 +1315,17 @@ function mountLiveSweatPage(win, container, options) {
   let pollTimer = null;
   let activeSyncKey = readSavedKey();
   let currentPayload = decodeLiveSweatHash(win.location.hash);
-  const titleEl = h(doc, "h1", { class: "vls-title" }, [currentPayload?.title ?? "VectorLine Live Sweat"]);
+  let latestEvaluatedCard = null;
+  let activeFilter = null;
+  let lockedGroupOrder = [];
+  let lastSortedAtMs = null;
+  const titleEl = h(doc, "h1", { class: "vls-title" }, ["Wager Tracker"]);
+  const dateEl = h(doc, "p", { class: "vls-date" }, [
+    currentPayload ? formatSweatDateHeading(currentPayload.title) : ""
+  ]);
+  dateEl.hidden = !currentPayload;
   const statusEl = h(doc, "p", { class: "vls-updated", role: "status", "aria-live": "polite" }, [
-    currentPayload || activeSyncKey ? "Connecting to live boxscore feed..." : "Scan QR code or paste a Live Sweat link below."
+    currentPayload || activeSyncKey ? "Connecting to live boxscore feed..." : "Scan QR code or paste a Wager Tracker link below."
   ]);
   const notifySelect = h(
     doc,
@@ -1022,18 +1338,22 @@ function mountLiveSweatPage(win, container, options) {
     doc,
     "button",
     { type: "button", class: "vls-btn-primary", "aria-label": "Refresh live boxscores" },
-    ["↻ Refresh"]
+    ["Refresh"]
   );
   const autoInput = h(doc, "input", { id: "vls-auto-poll", type: "checkbox" });
   autoInput.checked = true;
+  refreshBtn.hidden = autoInput.checked;
   const autoLabel = h(doc, "label", { for: "vls-auto-poll", class: "vls-auto-toggle" }, [
     autoInput,
     h(doc, "span", {}, ["Auto 30s"])
   ]);
   const headerBar = h(doc, "header", { class: "vls-topbar" }, [
     h(doc, "div", { class: "vls-title-col" }, [
-      h(doc, "div", { class: "vls-brand" }, ["⚡ VECTORLINE LIVE SWEAT"]),
-      titleEl,
+      h(doc, "div", { class: "vls-brand-row" }, [
+        renderHeaderBrandLogo(doc, brandLogoUrl, brandMonogram),
+        titleEl
+      ]),
+      dateEl,
       statusEl
     ]),
     h(doc, "div", { class: "vls-controls" }, [notifySelect, autoLabel, refreshBtn])
@@ -1042,32 +1362,93 @@ function mountLiveSweatPage(win, container, options) {
   const pasteInput = h(doc, "input", {
     type: "url",
     class: "vls-paste-input",
-    placeholder: "Paste Live Sweat URL (#k=... or #s=...) here",
-    "aria-label": "Live Sweat URL"
+    placeholder: "Paste Wager Tracker URL (#k=... or #s=...) here",
+    "aria-label": "Wager Tracker URL"
   });
-  const loadLinkBtn = h(doc, "button", { type: "button", class: "vls-btn-primary" }, ["Load Sweat Card"]);
+  const loadLinkBtn = h(doc, "button", { type: "button", class: "vls-btn-primary" }, ["Load Wager Tracker"]);
   const emptyCard = h(doc, "section", { class: "vls-empty" }, [
     h(doc, "p", {}, [
-      "Click 📱 Live Sweat inside your VectorLine extension and scan the VL QR code once — new bets added on desktop sync automatically!"
+      "Open Live Sweat inside your VectorLine extension and scan the VL QR code once — new bets added on desktop sync automatically."
     ]),
     h(doc, "div", { class: "vls-paste-row" }, [pasteInput, loadLinkBtn])
   ]);
   container.replaceChildren(headerBar, alertToastBanner, bodyRegion);
-  const renderCard = (card) => {
-    doc.title = card.title;
-    titleEl.textContent = card.title;
+  const resolveOrderedGroups = (groups, allowResort) => {
+    const nowMs = now().getTime();
+    const shouldResort = allowResort && (lastSortedAtMs === null || nowMs - lastSortedAtMs >= sortIntervalMs);
+    if (shouldResort) {
+      const sorted = sortLiveSweatGroups(groups);
+      lockedGroupOrder = sorted.map(groupOrderKey);
+      lastSortedAtMs = nowMs;
+      return sorted;
+    }
+    if (lockedGroupOrder.length === 0) {
+      return [...groups];
+    }
+    const byKey = /* @__PURE__ */ new Map();
+    const extras = [];
+    for (const grp of groups) {
+      byKey.set(groupOrderKey(grp), grp);
+    }
+    const ordered = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const k of lockedGroupOrder) {
+      const hit = byKey.get(k);
+      if (hit) {
+        ordered.push(hit);
+        seen.add(k);
+      }
+    }
+    for (const grp of groups) {
+      const k = groupOrderKey(grp);
+      if (!seen.has(k)) {
+        extras.push(grp);
+        lockedGroupOrder.push(k);
+      }
+    }
+    return [...ordered, ...extras];
+  };
+  const renderCard = (card, allowResort) => {
+    latestEvaluatedCard = card;
+    const cleanDate = formatSweatDateHeading(card.title);
+    doc.title = cleanDate ? `${cleanDate} — Wager Tracker` : "Wager Tracker";
+    dateEl.textContent = cleanDate;
+    dateEl.hidden = !cleanDate;
     if (card.groups.length === 0) {
       bodyRegion.replaceChildren(
         h(doc, "section", { class: "vls-empty" }, [
-          h(doc, "p", {}, ["Connected to desktop sync — no open wagers right now. Log wagers on desktop and they will appear here automatically."])
+          h(doc, "p", {}, [
+            "Connected to desktop sync — no open wagers right now. Log wagers on desktop and they will appear here automatically."
+          ])
         ])
       );
       return;
     }
-    bodyRegion.replaceChildren(
-      renderSummaryBar(doc, card),
-      ...card.groups.map((grp) => renderGroupCard(doc, grp, card.hideStakes, brandLogoUrl, brandMonogram))
-    );
+    const orderedGroups = resolveOrderedGroups(card.groups, allowResort);
+    const summaryBar = renderSummaryBar(doc, card, activeFilter, (clickedKey) => {
+      activeFilter = activeFilter === clickedKey ? null : clickedKey;
+      if (latestEvaluatedCard) {
+        renderCard(latestEvaluatedCard, false);
+      }
+    });
+    const visibleCards = [];
+    for (const grp of orderedGroups) {
+      const matchingWagers = grp.wagers.filter((w) => matchesDashboardFilter(w, activeFilter));
+      if (matchingWagers.length === 0) continue;
+      visibleCards.push(
+        renderGroupCard(doc, grp, matchingWagers, card.hideStakes, brandLogoUrl, brandMonogram)
+      );
+    }
+    if (visibleCards.length === 0 && activeFilter !== null) {
+      visibleCards.push(
+        h(doc, "section", { class: "vls-empty" }, [
+          h(doc, "p", {}, [
+            `No wagers currently in ${dashboardFilterLabel(activeFilter)} — tap the pill again to show all.`
+          ])
+        ])
+      );
+    }
+    bodyRegion.replaceChildren(summaryBar, ...visibleCards);
   };
   const resolveLatestPayload = async () => {
     const hashSyncKey = extractLiveSweatSyncKey(win.location.hash);
@@ -1097,13 +1478,13 @@ function mountLiveSweatPage(win, container, options) {
     if (destroyed || refreshing) return;
     refreshing = true;
     refreshBtn.disabled = true;
-    refreshBtn.textContent = "⏳ Updating…";
+    refreshBtn.textContent = "Updating...";
     try {
       const payload = await resolveLatestPayload();
       if (!payload) {
         bodyRegion.replaceChildren(emptyCard);
         if (activeSyncKey) {
-          statusEl.textContent = "⏳ Waiting for initial encrypted wager feed on GitHub Pages...";
+          statusEl.textContent = "Waiting for initial encrypted wager feed on GitHub Pages...";
         }
         return;
       }
@@ -1124,21 +1505,21 @@ function mountLiveSweatPage(win, container, options) {
       if (destroyed) return;
       const matchupMap = new Map(fetchedEntries);
       const evaluated = evaluateLiveSweat(payload, matchupMap);
-      renderCard(evaluated);
+      renderCard(evaluated, true);
       await notifier.processEvaluatedCard(evaluated);
-      const syncTag = activeSyncKey ? " • Live-Synced" : "";
-      statusEl.textContent = `Updated ${formatClockStamp(now())}${syncTag}`;
+      statusEl.textContent = `Updated ${formatClockStamp(now())}`;
     } catch (err) {
       if (!destroyed) {
-        statusEl.textContent = `⚠️ Refresh failed (${err instanceof Error ? err.message : String(err)}) — tap Refresh to retry.`;
+        statusEl.textContent = `Refresh failed (${err instanceof Error ? err.message : String(err)}) — tap Refresh to retry.`;
       }
     } finally {
       refreshing = false;
       refreshBtn.disabled = false;
-      refreshBtn.textContent = "↻ Refresh";
+      refreshBtn.textContent = "Refresh";
     }
   };
   const syncPolling = () => {
+    refreshBtn.hidden = autoInput.checked;
     if (pollTimer !== null) {
       clearInterval(pollTimer);
       pollTimer = null;
@@ -1159,6 +1540,8 @@ function mountLiveSweatPage(win, container, options) {
   };
   const onHashChange = () => {
     activeSyncKey = readSavedKey();
+    lastSortedAtMs = null;
+    lockedGroupOrder = [];
     syncPolling();
     void refresh();
   };
@@ -1167,9 +1550,9 @@ function mountLiveSweatPage(win, container, options) {
     void notifier.setMode(chosen).then(({ mode, permission }) => {
       syncPolling();
       if (mode === "off") {
-        statusEl.textContent = "🔕 Settled-bet notifications turned off.";
+        statusEl.textContent = "Settled-bet notifications turned off.";
       } else if (permission === "denied") {
-        statusEl.textContent = "⚠️ OS notifications blocked by browser settings — in-app settled banners remain active.";
+        statusEl.textContent = "OS notifications blocked by browser settings — in-app settled banners remain active.";
       } else {
         const label = SETTLED_NOTIFICATION_OPTIONS.find((o) => o.value === mode)?.label ?? mode;
         statusEl.textContent = `${label} active — auto-checking in background.`;
@@ -1184,6 +1567,8 @@ function mountLiveSweatPage(win, container, options) {
     if (syncKey) {
       win.location.hash = `#k=${encodeURIComponent(syncKey)}`;
       activeSyncKey = syncKey;
+      lastSortedAtMs = null;
+      lockedGroupOrder = [];
       notifHost.writeStorage(SAVED_SYNC_KEY_STORAGE, syncKey);
       syncPolling();
       void refresh();
@@ -1191,12 +1576,14 @@ function mountLiveSweatPage(win, container, options) {
     }
     void decodeLiveSweatHashAsync(rawLink).then((parsed) => {
       if (!parsed) {
-        statusEl.textContent = "⚠️ Could not decode a valid #k=... or #s=... Live Sweat card from that link.";
+        statusEl.textContent = "Could not decode a valid #k=... or #s=... Wager Tracker card from that link.";
         return;
       }
       const hashIdx = rawLink.indexOf("#");
       if (hashIdx >= 0) win.location.hash = rawLink.slice(hashIdx);
       currentPayload = parsed;
+      lastSortedAtMs = null;
+      lockedGroupOrder = [];
       syncPolling();
       void refresh();
     });
@@ -1204,7 +1591,7 @@ function mountLiveSweatPage(win, container, options) {
   win.addEventListener("hashchange", onHashChange);
   doc.addEventListener("visibilitychange", onVisibilityChange);
   if (currentPayload) {
-    renderCard(evaluateLiveSweat(currentPayload, /* @__PURE__ */ new Map()));
+    renderCard(evaluateLiveSweat(currentPayload, /* @__PURE__ */ new Map()), false);
   }
   if (currentPayload || activeSyncKey) {
     syncPolling();
@@ -1215,6 +1602,13 @@ function mountLiveSweatPage(win, container, options) {
   return {
     notifier,
     refresh,
+    getActiveFilter() {
+      return activeFilter;
+    },
+    setActiveFilter(next) {
+      activeFilter = next;
+      if (latestEvaluatedCard) renderCard(latestEvaluatedCard, false);
+    },
     destroy() {
       destroyed = true;
       if (pollTimer !== null) clearInterval(pollTimer);
