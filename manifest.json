@@ -1,6 +1,6 @@
 {
-  "name": "[DEV] VectorLine Companion — Wager Tracker & AI Sweat",
-  "short_name": "VectorLi DEV",
+  "name": "VectorLine Companion — Wager Tracker & AI Sweat",
+  "short_name": "VectorLine",
   "description": "Mobile & desktop multi-sport wager tracker with Android & Apple iOS Share Sheet AI Sweat and printable action sheets.",
   "start_url": "./index.html",
   "scope": "./",

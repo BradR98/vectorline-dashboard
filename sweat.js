@@ -400,6 +400,22 @@ function badgeForStatus(status) {
       return "⚪ UNLISTED";
   }
 }
+var SETTLED_UNIT_EXPAND = {
+  AST: "Assists",
+  PTS: "Points",
+  G: "Goals",
+  SV: "Saves",
+  REB: "Rebounds",
+  BS: "Blocks"
+};
+function normalizeSettledStatHeadline(rawResult) {
+  const clean = String(rawResult || "").trim();
+  if (!clean) return "";
+  const m = /^(-?\d+(?:\.\d+)?)\s+(AST|PTS|G|SV|REB|BS)$/i.exec(clean);
+  if (!m) return clean;
+  const expanded = SETTLED_UNIT_EXPAND[m[2].toUpperCase()];
+  return expanded ? `${m[1]} ${expanded}` : clean;
+}
 function settledGradeToStatus(grade) {
   if (grade === "WIN") return "CASHED";
   if (grade === "LOSS") return "BUSTED";
@@ -516,8 +532,9 @@ function evaluateLiveSweat(payload, matchupsByLeagueDate) {
       const settledStatus = settledGradeToStatus(item.settledGrade);
       let ev = rawEv;
       if (settledStatus !== null) {
-        const hasLiveBoxscoreStat = rawEv.status !== "PRE_GAME" && rawEv.status !== "UNMATCHED";
-        const fallbackHeadline = item.settledResult || (settledStatus === "CASHED" ? "Settled WIN" : settledStatus === "BUSTED" ? "Settled LOSS" : "Settled PUSH");
+        const hasLiveBoxscoreStat = rawEv.currentStat !== null && rawEv.status !== "PRE_GAME";
+        const normalizedSettled = normalizeSettledStatHeadline(item.settledResult);
+        const fallbackHeadline = normalizedSettled || (settledStatus === "CASHED" ? "Settled WIN" : settledStatus === "BUSTED" ? "Settled LOSS" : "Settled PUSH");
         ev = {
           ...rawEv,
           status: settledStatus,
@@ -542,8 +559,13 @@ function evaluateLiveSweat(payload, matchupsByLeagueDate) {
       else liveOnPaceCount += 1;
       return ev;
     });
+    const resolvedGroup = matchup ? {
+      ...grp,
+      awayTeam: matchup.awayTeam || grp.awayTeam,
+      homeTeam: matchup.homeTeam || grp.homeTeam
+    } : grp;
     return {
-      group: grp,
+      group: resolvedGroup,
       state,
       awayScore: matchup?.awayScore ?? null,
       homeScore: matchup?.homeScore ?? null,

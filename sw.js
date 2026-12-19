@@ -1,7 +1,7 @@
 "use strict";
 (() => {
   // apps/web/src/sw.ts
-  var WEB_CACHE_NAME = "vectorline-companion-v5";
+  var WEB_CACHE_NAME = "vectorline-companion-v6";
   var APP_SHELL_ASSETS = [
     "./",
     "./index.html",
